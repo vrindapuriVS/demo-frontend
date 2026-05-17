@@ -1,6 +1,71 @@
 import { Area, ComposedChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend } from 'recharts';
 import { useMemo, useRef, useEffect, useState } from 'react';
 
+const MAX_RENDER_POINTS = 1200;
+const MAX_AXIS_TICKS = 10;
+const MAX_MARKER_POINTS = 180;
+
+const sampleRows = <T,>(rows: T[], maxPoints: number): T[] => {
+  if (rows.length <= maxPoints) return rows;
+  if (maxPoints <= 2) return [rows[0]!, rows[rows.length - 1]!];
+  const lastIndex = rows.length - 1;
+  const sampled: T[] = [];
+  for (let i = 0; i < maxPoints; i += 1) {
+    const idx = Math.round((i * lastIndex) / (maxPoints - 1));
+    const item = rows[idx]!;
+    if (sampled[sampled.length - 1] !== item) {
+      sampled.push(item);
+    }
+  }
+  return sampled;
+};
+
+const buildTickSample = (values: number[], maxTicks: number): number[] => {
+  const unique = Array.from(new Set(values.filter((value) => Number.isFinite(value)))).sort((a, b) => a - b);
+  if (unique.length <= maxTicks) return unique;
+  return sampleRows(unique, maxTicks);
+};
+
+const getDataStats = (points: DataPoint[]) => {
+  let aoaMin = Number.POSITIVE_INFINITY;
+  let aoaMax = Number.NEGATIVE_INFINITY;
+  let meanMin = Number.POSITIVE_INFINITY;
+  let meanMax = Number.NEGATIVE_INFINITY;
+  let rows = 0;
+
+  for (const point of points) {
+    const aoa = point.AOA;
+    const mean = point.Mean;
+    if (!Number.isFinite(aoa) || !Number.isFinite(mean)) continue;
+    rows += 1;
+    aoaMin = Math.min(aoaMin, aoa);
+    aoaMax = Math.max(aoaMax, aoa);
+    meanMin = Math.min(meanMin, mean);
+    meanMax = Math.max(meanMax, mean);
+  }
+
+  if (!rows) return null;
+  return { rows, aoaMin, aoaMax, meanMin, meanMax };
+};
+
+const getYRange = (points: DataPoint[]) => {
+  let yMin = Number.POSITIVE_INFINITY;
+  let yMax = Number.NEGATIVE_INFINITY;
+
+  for (const point of points) {
+    const lower = point.Mean - point.UQ;
+    const upper = point.Mean + point.UQ;
+    if (Number.isFinite(lower)) yMin = Math.min(yMin, lower);
+    if (Number.isFinite(upper)) yMax = Math.max(yMax, upper);
+  }
+
+  if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+    return null;
+  }
+
+  return { yMin, yMax };
+};
+
 const createCustomYAxisLabel = (labelText: string, color: string) => {
   return (props: any) => {
     const { viewBox } = props;
@@ -64,8 +129,9 @@ export default function UQChart({
   options,
 }: UQChartProps) {
   const [chartBodySize, setChartBodySize] = useState({ width: 0, height: 0 });
+  const sampledData = useMemo(() => sampleRows(data, MAX_RENDER_POINTS), [data]);
   const chartData = useMemo(() => {
-    return data.map(point => ({
+    return sampledData.map(point => ({
       AOA: point.AOA,
       Mean: point.Mean,
       UQ: point.UQ,
@@ -73,21 +139,11 @@ export default function UQChart({
       UpperBound: point.Mean + point.UQ,
       UpperDelta: point.UQ * 2,
     }));
-  }, [data]);
+  }, [sampledData]);
 
   const dataStats = useMemo(() => {
-    if (!chartData.length) return null;
-    const aoaValues = chartData.map((point) => point.AOA).filter((value) => Number.isFinite(value));
-    const meanValues = chartData.map((point) => point.Mean).filter((value) => Number.isFinite(value));
-    if (!aoaValues.length || !meanValues.length) return null;
-    return {
-      rows: chartData.length,
-      aoaMin: Math.min(...aoaValues),
-      aoaMax: Math.max(...aoaValues),
-      meanMin: Math.min(...meanValues),
-      meanMax: Math.max(...meanValues),
-    };
-  }, [chartData]);
+    return getDataStats(data);
+  }, [data]);
 
   const showMean = options?.showMean ?? true;
   const showCI = (options?.plotStyle ?? "both") === "both" && (options?.showCI ?? true);
@@ -124,23 +180,19 @@ export default function UQChart({
   );
   const xTicks = useMemo(() => {
     if (!xValues.length) return [] as number[];
-    return Array.from(new Set(xValues)).sort((a, b) => a - b);
+    return buildTickSample(xValues, MAX_AXIS_TICKS);
   }, [xValues]);
   const xDomain: [number, number] = xTicks.length
-    ? [xTicks[0], xTicks[xTicks.length - 1]]
+    ? [dataStats?.aoaMin ?? xTicks[0], dataStats?.aoaMax ?? xTicks[xTicks.length - 1]]
     : [0, 1];
 
-  const yValues = useMemo(() => {
-    return data
-      .flatMap((point) => [point.Mean - point.UQ, point.Mean + point.UQ])
-      .filter((value) => Number.isFinite(value));
-  }, [data]);
-  const yMin = yValues.length ? Math.min(...yValues) : (isDrag ? 0 : 0.25);
-  const yMax = yValues.length ? Math.max(...yValues) : (isDrag ? 0.04 : 1.75);
+  const yRange = useMemo(() => getYRange(data), [data]);
+  const yMin = yRange?.yMin ?? (isDrag ? 0 : 0.25);
+  const yMax = yRange?.yMax ?? (isDrag ? 0.04 : 1.75);
   const yPadding = Math.max((yMax - yMin) * 0.1, isDrag ? 0.002 : 0.05);
   const yDomain: [number, number] = [yMin - yPadding, yMax + yPadding];
   const yTicks = useMemo(() => {
-    if (!yValues.length) return [] as number[];
+    if (!yRange) return [] as number[];
     const steps = 5;
     const step = (yDomain[1] - yDomain[0]) / (steps - 1 || 1);
     return Array.from({ length: steps }, (_, idx) => {
@@ -148,10 +200,11 @@ export default function UQChart({
       const precision = isDrag ? 3 : 2;
       return Number(value.toFixed(precision));
     });
-  }, [yDomain, yValues.length, isDrag]);
+  }, [yDomain, yRange, isDrag]);
 
   const chartBodyRef = useRef<HTMLDivElement>(null);
   const CustomLabel = createCustomYAxisLabel(yAxisLabel, axisTextColor);
+  const effectiveShowMarkers = showMarkers && chartData.length <= MAX_MARKER_POINTS;
 
   useEffect(() => {
     if (!chartBodyRef.current || typeof ResizeObserver === 'undefined') return;
@@ -159,8 +212,13 @@ export default function UQChart({
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      const { width, height } = entry.contentRect;
-      setChartBodySize({ width, height });
+      const width = Math.floor(entry.contentRect.width);
+      const height = Math.floor(entry.contentRect.height);
+      setChartBodySize((current) =>
+        current.width === width && current.height === height
+          ? current
+          : { width, height }
+      );
     });
     observer.observe(target);
     return () => observer.disconnect();
@@ -174,8 +232,8 @@ export default function UQChart({
       <div className="chart-body" ref={chartBodyRef}>
         {chartBodySize.width > 0 && chartBodySize.height > 0 && (
           <ComposedChart
-            width={Math.floor(chartBodySize.width)}
-            height={Math.floor(chartBodySize.height)}
+            width={chartBodySize.width}
+            height={chartBodySize.height}
             data={chartData}
             margin={isAnsys ? { top: 20, right: 24, left: 54, bottom: 48 } : { top: 24, right: 16, left: 48, bottom: 42 }}
             style={{ background: 'transparent' }}
@@ -281,8 +339,8 @@ export default function UQChart({
                 stroke={color}
                 strokeWidth={isAnsys ? 2.1 : 2.5}
                 strokeDasharray={isDashed ? "5 5" : "0"}
-                dot={showMarkers ? { fill: color, r: isAnsys ? 3 : 4, strokeWidth: 2, stroke: isAnsys ? '#f8fafc' : '#ffffff' } : false}
-                activeDot={showMarkers ? { r: isAnsys ? 4 : 5, strokeWidth: 2, stroke: isAnsys ? '#f8fafc' : '#ffffff' } : false}
+                dot={effectiveShowMarkers ? { fill: color, r: isAnsys ? 3 : 4, strokeWidth: 2, stroke: isAnsys ? '#f8fafc' : '#ffffff' } : false}
+                activeDot={effectiveShowMarkers ? { r: isAnsys ? 4 : 5, strokeWidth: 2, stroke: isAnsys ? '#f8fafc' : '#ffffff' } : false}
                 name={meanLabel}
                 isAnimationActive={false}
                 legendType="line"

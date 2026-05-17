@@ -7,8 +7,12 @@ import AnalysisResultsWizard from "./AnalysisResultsWizard";
 import StlPreview from "./StlPreview";
 import VtuPreview from "./VtuPreview";
 import UQChart from "./UQChart";
+import GeometryPromptPanel from "./GeometryPromptPanel";
+import SimulationStatusCorner from "./SimulationStatusCorner";
 import { useAppLayout, type AnalysisFlowStep } from "../context/AppLayoutContext";
 import { sessionsApi, casesApi, jobsApi, llmApi, resultsApi, foamApi } from "../services/api";
+import { initialSimulationSteps, type SimulationStep } from "../demo/sstDemoConfig";
+import { fetchCoefficientRows, runSimulationFlow } from "../demo/runSimulationFlow";
 
 type Message = {
   id: number;
@@ -382,6 +386,13 @@ export default function ChatWindow() {
   const [pipelineComplete, setPipelineComplete] = useState(false);
   const [activeFlowMessageId, setActiveFlowMessageId] = useState<number | null>(null);
   const [activeFlowStep, setActiveFlowStep] = useState<AnalysisFlowStep | null>(null);
+  const [simulationSteps, setSimulationSteps] = useState<SimulationStep[]>(initialSimulationSteps);
+  const [simFlowBusy, setSimFlowBusy] = useState(false);
+  const [showLiveCharts, setShowLiveCharts] = useState(false);
+  const [viewerWireframe, setViewerWireframe] = useState(false);
+  const [viewerPressure, setViewerPressure] = useState(false);
+  const [geometryPromptSubmitted, setGeometryPromptSubmitted] = useState(false);
+  const simMessageIdRef = useRef<number | null>(null);
   const messageIdRef = useRef(0);
 
   const statusMessages = [
@@ -429,18 +440,51 @@ export default function ChatWindow() {
     return () => setAnalysisFlow(null);
   }, [sidebarAnalysisFlow, setAnalysisFlow]);
 
+  const finalChartsReady = Boolean(
+    activeFlowMessage?.analysis?.charts?.cl?.length &&
+      activeFlowMessage?.analysis?.charts?.cd?.length &&
+      viewerPressure &&
+      !showLiveCharts
+  );
+
+  const liveIterationReady = Boolean(showLiveCharts);
+
+  const liveIteration = useMemo(() => {
+    const cl = activeFlowMessage?.analysis?.charts?.cl;
+    if (!cl?.length) return 0;
+    const last = cl[cl.length - 1];
+    return last ? Math.round(last.AOA) : 0;
+  }, [activeFlowMessage?.analysis?.charts?.cl]);
+
+  // Full-screen iteration charts as soon as the simulation starts (after mesh).
+  useEffect(() => {
+    if (!showLiveCharts || activeFlowMessageId === null) return;
+    setActiveFlowStep((current) =>
+      current === null || current === "geometry" ? "cl" : current
+    );
+  }, [showLiveCharts, activeFlowMessageId]);
+
+  const chartsReady = finalChartsReady || liveIterationReady;
+
   const activeGeometryResultsNav = useMemo(() => {
     if (activeFlowMessageId === null) {
       return undefined;
     }
     return {
-      chartsReady: true,
-      pipelineBusy: thinking,
+      chartsReady,
+      pipelineBusy: thinking || simFlowBusy,
       resultsWizardOpen: activeFlowStep !== null && activeFlowStep !== "geometry",
-      onContinueToCL: () => setActiveFlowStep("cl"),
+      onContinueToCL: chartsReady ? () => setActiveFlowStep("cl") : undefined,
       onExit: closeAnalysisFlow,
     };
-  }, [activeFlowMessageId, thinking, activeFlowStep, closeAnalysisFlow]);
+  }, [
+    activeFlowMessageId,
+    thinking,
+    simFlowBusy,
+    activeFlowStep,
+    chartsReady,
+    closeAnalysisFlow,
+  ]);
 
   // Cycle through status messages while backend processes
   useEffect(() => {
@@ -932,6 +976,213 @@ export default function ChatWindow() {
     }
   };
 
+  const loadFoamZipIntoMessage = useCallback(
+    async (messageId: number, zipFile: File) => {
+      const foamRes = await foamApi.loadFoam(zipFile, "vtu");
+      if (foamRes.error || !foamRes.data?.vtu_base64) {
+        throw new Error(foamRes.error || "OpenFOAM VTU payload missing");
+      }
+      const binary = atob(foamRes.data.vtu_base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const outName = foamRes.data.filename || "openfoam_processed.vtu";
+      const vtuFile = new File([bytes], outName, { type: "application/octet-stream" });
+      const vtuUrl = URL.createObjectURL(vtuFile);
+
+      const inlineCoefficientCharts = extractChartsFromPayload(
+        foamRes.data?.metadata?.coefficient_charts
+      );
+      const inlinePlotDataCharts = extractChartsFromPayload(foamRes.data?.metadata?.plot_data);
+      const residualPlotData = extractResidualDataFromPayload(
+        foamRes.data?.metadata?.residual_plot_data
+      );
+      let mergedCharts = mergeChartBundles(inlineCoefficientCharts, inlinePlotDataCharts);
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? {
+                ...m,
+                viewerType: "vtu" as const,
+                vtuPreview: { fileName: outName, vtuUrl },
+                stlPreview: undefined,
+                analysis: {
+                  progressStep: STEPS.length,
+                  charts: mergedCharts,
+                  residuals: residualPlotData,
+                  summary: "Mesh extracted from OpenFOAM case.",
+                },
+              }
+            : m
+        )
+      );
+    },
+    []
+  );
+
+  const loadFinalAoaCharts = useCallback(async (): Promise<ChartBundle> => {
+    const cl = await loadCSVData("SST_CL_UQ_Results.csv");
+    const cd = await loadCSVData("SST_CD_UQ_Results.csv");
+    const aoas = Array.from({ length: 8 }, (_, i) => 2 + i * 2);
+    return {
+      cl:
+        cl && cl.length
+          ? cl
+          : aoas.map((aoa) => ({
+              AOA: aoa,
+              Mean: 0.3 + aoa * 0.08,
+              UQ: 0.02 + aoa * 0.005,
+            })),
+      cd:
+        cd && cd.length
+          ? cd
+          : aoas.map((aoa) => ({
+              AOA: aoa,
+              Mean: 0.015 + aoa * 0.001,
+              UQ: 0.001 + aoa * 0.0003,
+            })),
+    };
+  }, [loadCSVData]);
+
+  // Recover demo/final charts if the results wizard opens with empty data.
+  useEffect(() => {
+    if (activeFlowMessageId === null || activeFlowStep === null || activeFlowStep === "geometry") {
+      return;
+    }
+    const charts = activeFlowMessage?.analysis?.charts;
+    if (charts?.cl?.length && charts?.cd?.length) {
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const loaded = await loadFinalAoaCharts();
+      if (cancelled) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== activeFlowMessageId) return m;
+          const existing = m.analysis?.charts;
+          if (existing?.cl?.length && existing?.cd?.length) return m;
+          return {
+            ...m,
+            analysis: {
+              progressStep: STEPS.length,
+              charts: loaded,
+              residuals: m.analysis?.residuals ?? null,
+              summary:
+                m.analysis?.summary ??
+                "SST simulation results loaded from demo coefficient data.",
+            },
+          };
+        })
+      );
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFlowMessageId, activeFlowStep, activeFlowMessage, loadFinalAoaCharts]);
+
+  const runSimulationFromGeometry = useCallback(
+    async (messageId: number, prompt: string, zipFile: File) => {
+      if (simFlowBusy || thinking) return;
+      simMessageIdRef.current = messageId;
+      setGeometryPromptSubmitted(true);
+      setSimFlowBusy(true);
+      setPipelineComplete(false);
+      setViewerPressure(false);
+      setViewerWireframe(false);
+      setShowLiveCharts(false);
+      setSimulationSteps(initialSimulationSteps());
+      setActiveFlowStep("geometry");
+      setActiveFlowMessageId(messageId);
+
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, text: prompt, file: zipFile } : m))
+      );
+
+      const mid = () => simMessageIdRef.current;
+
+      const api = {
+        setSimulationSteps,
+        loadFoamZip: async (file: File) => {
+          const id = mid();
+          if (id === null) throw new Error("No active message");
+          await loadFoamZipIntoMessage(id, file);
+        },
+        setViewerWireframe,
+        setViewerPressureMode: setViewerPressure,
+        setThinking,
+        setShowLiveCharts,
+        updateLiveAnalysis: (payload: {
+          charts?: ChartBundle;
+          residuals?: AnalysisResult["residuals"];
+          summary?: string;
+          finalCharts?: ChartBundle;
+        }) => {
+          const id = mid();
+          if (id === null) return;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== id) return m;
+              const incoming = payload.finalCharts ?? payload.charts;
+              const charts =
+                incoming?.cl?.length && incoming?.cd?.length
+                  ? incoming
+                  : m.analysis?.charts ?? incoming ?? null;
+              return {
+                ...m,
+                analysis: {
+                  progressStep: STEPS.length,
+                  charts,
+                  residuals: payload.residuals ?? m.analysis?.residuals ?? null,
+                  summary: payload.summary ?? m.analysis?.summary,
+                },
+              };
+            })
+          );
+          if (payload.finalCharts) setPipelineComplete(true);
+        },
+        loadFinalCharts: loadFinalAoaCharts,
+        fetchCoefficientRows,
+        tryRunBackendPipeline: async () => false,
+      };
+
+      try {
+        await runSimulationFlow(api, prompt, zipFile);
+      } catch (err) {
+        console.error("Simulation flow failed:", err);
+        const id = mid();
+        if (id !== null) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === id
+                ? {
+                    ...m,
+                    analysis: {
+                      progressStep: STEPS.length,
+                      charts: null,
+                      summary: err instanceof Error ? err.message : "Simulation failed",
+                      error: err instanceof Error ? err.message : "Simulation failed",
+                    },
+                  }
+                : m
+            )
+          );
+        }
+      } finally {
+        setSimFlowBusy(false);
+        setThinking(false);
+      }
+    },
+    [
+      simFlowBusy,
+      thinking,
+      loadFoamZipIntoMessage,
+      loadFinalAoaCharts,
+    ]
+  );
+
   const sendMessage = async (text: string, file?: File | null) => {
     const userMessage = text || (file ? `Uploaded: ${file.name}` : "");
     const messageId = messageIdRef.current++;
@@ -975,9 +1226,14 @@ export default function ChatWindow() {
       },
     ]);
 
-    if (isLocalPreviewFile) {
+    if (isLocalPreviewFile && /\.stl$/i.test(file?.name ?? "")) {
       setActiveFlowMessageId(messageId);
       setActiveFlowStep("geometry");
+      simMessageIdRef.current = messageId;
+      setGeometryPromptSubmitted(false);
+      setSimulationSteps(initialSimulationSteps());
+      setViewerPressure(false);
+      setShowLiveCharts(false);
     }
 
     setThinking(true);
@@ -985,6 +1241,19 @@ export default function ChatWindow() {
 
     if (isPreviewableMesh) {
       try {
+        if (isFoamCaseInput && file) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: messageIdRef.current++,
+              role: "assistant",
+              text: "Attach your OpenFOAM case (.zip) in the prompt panel below the geometry viewer, then click Run simulation.",
+            },
+          ]);
+          setThinking(false);
+          return;
+        }
+
         if (isFoamMarkerOnly) {
           setMessages((prev) => [
             ...prev,
@@ -997,110 +1266,8 @@ export default function ChatWindow() {
           return;
         }
 
-        if (isFoamCaseInput && file) {
-          const foamRes = await foamApi.loadFoam(file, "vtu");
-          if (foamRes.error) {
-            const statusInfo = foamRes.status ? ` (HTTP ${foamRes.status})` : "";
-            throw new Error(`${foamRes.error}${statusInfo}`);
-          }
-          if (!foamRes.data) {
-            throw new Error("OpenFOAM backend returned empty response.");
-          }
-          if (!foamRes.data.vtu_base64) {
-            // Surface actual contract mismatch details instead of a generic failure.
-            const reportedFormat = foamRes.data.output_format || "unknown";
-            const hasJsonPayload = Boolean(foamRes.data.dataset);
-            const warningText = foamRes.data.warnings?.join(" ") || "";
-            const payloadKeys = Object.keys((foamRes.data as unknown as Record<string, unknown>) || {}).join(", ");
-            throw new Error(
-              `OpenFOAM processing succeeded but VTU payload missing. output_format=${reportedFormat}, has_json=${hasJsonPayload}, keys=[${payloadKeys}]. ${warningText}`.trim()
-            );
-          }
-          const binary = atob(foamRes.data.vtu_base64);
-          const bytes = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-          const outName = foamRes.data.filename || "openfoam_processed.vtu";
-          const vtuFile = new File([bytes], outName, { type: "application/octet-stream" });
-          const vtuUrl = URL.createObjectURL(vtuFile);
-
-          const inlineCoefficientCharts = extractChartsFromPayload(
-            foamRes.data?.metadata?.coefficient_charts
-          );
-          const inlinePlotDataCharts = extractChartsFromPayload(
-            foamRes.data?.metadata?.plot_data
-          );
-          const residualPlotData = extractResidualDataFromPayload(
-            foamRes.data?.metadata?.residual_plot_data
-          );
-          let mergedCharts = mergeChartBundles(
-            inlineCoefficientCharts,
-            inlinePlotDataCharts
-          );
-
-          const datasetId = String(
-            foamRes.data?.dataset_id ??
-              foamRes.data?.metadata?.dataset_id ??
-              foamRes.data?.metadata?.datasetId ??
-              ""
-          ).trim();
-
-          if ((!mergedCharts.cl.length || !mergedCharts.cd.length) && datasetId) {
-            try {
-              const plotDataRes = await foamApi.getPlotData(datasetId);
-              if (!plotDataRes.error && plotDataRes.data) {
-                mergedCharts = mergeChartBundles(
-                  mergedCharts,
-                  extractChartsFromPayload(plotDataRes.data)
-                );
-              }
-            } catch (plotDataError) {
-              console.warn("Could not load OpenFOAM plot-data for preview:", plotDataError);
-            }
-          }
-
-          const hasCoeffRows = mergedCharts.cl.length > 0 || mergedCharts.cd.length > 0;
-
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === messageId
-                ? {
-                    ...m,
-                    viewerType: "vtu",
-                    vtuPreview: {
-                      fileName: outName,
-                      vtuUrl,
-                    },
-                    stlPreview: undefined,
-                    analysis: {
-                      progressStep: STEPS.length,
-                      charts: mergedCharts,
-                      residuals: residualPlotData,
-                      summary: hasCoeffRows
-                        ? "Lift (CL) and drag (CD) preview data was loaded from your uploaded case or backend plot metadata. If uncertainty bands were missing, synthetic UQ values were used so the graphs still render."
-                        : "No CL/CD series was found in this archive or backend plot metadata. Add postProcessing/forceCoeffs coefficient*.dat, CL/CD CSVs, or backend plot_data so the graphs can render.",
-                    },
-                  }
-                : m
-            )
-          );
-          setActiveFlowMessageId(messageId);
-          setActiveFlowStep("geometry");
-          const foamWarnings = foamRes.data?.warnings;
-          if (foamWarnings?.length) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: messageIdRef.current++,
-                role: "assistant",
-                text: `OpenFOAM loaded with warnings: ${foamWarnings.join(" ")}`,
-              },
-            ]);
-          }
-          return;
-        }
-
         const sessionResponse = await sessionsApi.create(
-          `Mesh — ${file.name}`,
+          `Mesh — ${file!.name}`,
           text?.trim() || "Mesh geometry"
         );
         if (sessionResponse.error || !sessionResponse.data) {
@@ -1213,6 +1380,29 @@ export default function ChatWindow() {
     }
   };
 
+  const buildViewerSlots = (messageId: number, message: Message) => {
+    const isActive = activeFlowMessageId === messageId;
+    const showPromptPanel =
+      isActive &&
+      activeFlowStep === "geometry" &&
+      Boolean(message.stlPreview) &&
+      !geometryPromptSubmitted;
+
+    const statusCorner =
+      isActive && simulationSteps.some((s) => s.status !== "pending") ? (
+        <SimulationStatusCorner steps={simulationSteps} />
+      ) : null;
+
+    const geometryPromptPanel = showPromptPanel ? (
+      <GeometryPromptPanel
+        busy={simFlowBusy}
+        disabled={thinking}
+        onRun={(prompt, zip) => void runSimulationFromGeometry(messageId, prompt, zip)}
+      />
+    ) : null;
+
+    return { geometryPromptPanel, statusCorner };
+  };
 
   const hasResults = messages.some(m => m.analysis);
   // Show layout when user has sent a message, or we are processing
@@ -1255,39 +1445,44 @@ export default function ChatWindow() {
                       activeFlowStep !== null &&
                       activeFlowStep !== "geometry";
                     const showVtuPreview = !hideGeometryPreview;
+                    const slots = buildViewerSlots(message.id, message);
+                    const viewerNav =
+                      activeFlowMessageId === message.id ? activeGeometryResultsNav : undefined;
                     return (
                       <>
                   {message.stlPreview && (
                     message.viewerType === "stl" ? (
                       <div
-                        className="stl-preview-in-chat"
+                        className="stl-preview-in-chat stl-preview-in-chat--demo-host"
                         style={hideGeometryPreview ? { display: "none" } : undefined}
                       >
                         <StlPreview
                           caseId={message.stlPreview.caseId}
                           fileName={message.stlPreview.fileName}
                           file={message.stlPreview.file}
+                          demoWireframe={activeFlowMessageId === message.id && viewerWireframe}
                           analysisLoading={
                             activeFlowMessageId === message.id &&
                             activeFlowStep !== null &&
                             activeFlowStep !== "geometry"
                           }
-                          geometryResultsNav={
-                            activeFlowMessageId === message.id ? activeGeometryResultsNav : undefined
-                          }
+                          geometryPromptPanel={slots.geometryPromptPanel}
+                          simulationStatusCorner={slots.statusCorner}
+                          geometryResultsNav={viewerNav}
                         />
                       </div>
                     ) : null
                   )}
                   {message.vtuPreview && (
                     message.viewerType === "vtu" && showVtuPreview ? (
-                      <div className="stl-preview-in-chat">
+                      <div className="stl-preview-in-chat stl-preview-in-chat--demo-host">
                         <VtuPreview
                           fileName={message.vtuPreview.fileName}
                           vtuUrl={message.vtuPreview.vtuUrl}
-                          geometryResultsNav={
-                            activeFlowMessageId === message.id ? activeGeometryResultsNav : undefined
-                          }
+                          demoPressureMode={activeFlowMessageId === message.id && viewerPressure}
+                          geometryPromptPanel={slots.geometryPromptPanel}
+                          simulationStatusCorner={slots.statusCorner}
+                          geometryResultsNav={viewerNav}
                         />
                       </div>
                     ) : null
@@ -1323,7 +1518,10 @@ export default function ChatWindow() {
                       </div>
                     </div>
                   )}
-                  {message.analysis && message.analysis.progressStep >= STEPS.length && (
+                  {message.analysis &&
+                    message.analysis.progressStep >= STEPS.length &&
+                    activeFlowMessageId === message.id &&
+                    activeFlowStep !== "geometry" && (
                     <div className="message-results">
                       {message.analysis.error ? (
                         <div className="error-message" style={{ color: '#EF4444', padding: '1rem' }}>
@@ -1372,6 +1570,10 @@ export default function ChatWindow() {
           clData={activeFlowMessage.analysis?.charts?.cl ?? []}
           cdData={activeFlowMessage.analysis?.charts?.cd ?? []}
           residualData={activeFlowMessage.analysis?.residuals ?? null}
+          chartMode={showLiveCharts ? "iteration" : "aoa"}
+          liveSimulation={showLiveCharts}
+          currentIteration={liveIteration}
+          simulationSteps={showLiveCharts ? simulationSteps : undefined}
           onStepChange={handleFlowStepSelect}
           onBackToGeometry={() => setActiveFlowStep("geometry")}
           onExit={closeAnalysisFlow}
@@ -1380,9 +1582,14 @@ export default function ChatWindow() {
 
       {/* Chat input via portal - fixed at viewport bottom, escapes parent transform */}
       {typeof document !== "undefined" &&
+        !(
+          activeFlowMessageId !== null &&
+          activeFlowStep === "geometry" &&
+          Boolean(activeFlowMessage?.stlPreview || activeFlowMessage?.vtuPreview)
+        ) &&
         createPortal(
           <div className="chat-input-container-center">
-            <ChatInput onSend={sendMessage} disabled={thinking} />
+            <ChatInput onSend={sendMessage} disabled={thinking || simFlowBusy} stlOnlyAutoUpload />
           </div>,
           document.body
         )}

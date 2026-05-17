@@ -11,7 +11,9 @@ import {
   YAxis,
 } from "recharts";
 import UQChart from "./UQChart";
+import SimulationStatusCorner from "./SimulationStatusCorner";
 import { useAppLayout } from "../context/AppLayoutContext";
+import type { SimulationStep } from "../demo/sstDemoConfig";
 
 type ChartRow = { AOA: number; Mean: number; UQ: number };
 type StepKey = "cl" | "cd" | "residuals";
@@ -39,6 +41,10 @@ type AnalysisResultsWizardProps = {
   clData: ChartRow[];
   cdData: ChartRow[];
   residualData: ResidualData | null;
+  chartMode?: "iteration" | "aoa";
+  liveSimulation?: boolean;
+  currentIteration?: number;
+  simulationSteps?: SimulationStep[];
   onStepChange: (step: StepKey) => void;
   onBackToGeometry: () => void;
   onExit: () => void;
@@ -73,6 +79,52 @@ const residualColorFor = (key: string, index: number) => {
   return FALLBACK_RESIDUAL_COLORS[index % FALLBACK_RESIDUAL_COLORS.length]!;
 };
 
+const MAX_RESIDUAL_POINTS = 1500;
+const MAX_RESIDUAL_MARKERS = 200;
+
+const sampleRows = <T,>(rows: T[], maxPoints: number): T[] => {
+  if (rows.length <= maxPoints) return rows;
+  if (maxPoints <= 2) return [rows[0]!, rows[rows.length - 1]!];
+  const lastIndex = rows.length - 1;
+  const sampled: T[] = [];
+  for (let i = 0; i < maxPoints; i += 1) {
+    const idx = Math.round((i * lastIndex) / (maxPoints - 1));
+    const item = rows[idx]!;
+    if (sampled[sampled.length - 1] !== item) {
+      sampled.push(item);
+    }
+  }
+  return sampled;
+};
+
+const getChartBounds = (rows: ChartRow[]) => {
+  let aoaMin = Number.POSITIVE_INFINITY;
+  let aoaMax = Number.NEGATIVE_INFINITY;
+  let valueMin = Number.POSITIVE_INFINITY;
+  let valueMax = Number.NEGATIVE_INFINITY;
+  let count = 0;
+
+  for (const row of rows) {
+    if (Number.isFinite(row.AOA)) {
+      aoaMin = Math.min(aoaMin, row.AOA);
+      aoaMax = Math.max(aoaMax, row.AOA);
+    }
+    if (Number.isFinite(row.Mean)) {
+      valueMin = Math.min(valueMin, row.Mean);
+      valueMax = Math.max(valueMax, row.Mean);
+    }
+    count += 1;
+  }
+
+  return {
+    pointCount: count,
+    aoaMin: Number.isFinite(aoaMin) ? aoaMin : null,
+    aoaMax: Number.isFinite(aoaMax) ? aoaMax : null,
+    valueMin: Number.isFinite(valueMin) ? valueMin : null,
+    valueMax: Number.isFinite(valueMax) ? valueMax : null,
+  };
+};
+
 const buildResidualRows = (residualData: ResidualData | null): ResidualChartRow[] => {
   if (!residualData?.series?.length) return [];
   const maxLen = residualData.series.reduce((best, series) => Math.max(best, series.values.length), 0);
@@ -101,22 +153,35 @@ function ResidualChart({
   xAxisLabel: string;
   yAxisLabel: string;
 }) {
-  const yValues = data.flatMap((row) =>
-    series
-      .filter((entry) => visibleSeries[entry.key])
-      .map((entry) => row[entry.key])
-      .filter((value): value is number => typeof value === "number" && Number.isFinite(value))
-  );
-  const yMin = yValues.length ? Math.min(...yValues) : 0;
-  const yMax = yValues.length ? Math.max(...yValues) : 1;
+  const displayData = useMemo(() => sampleRows(data, MAX_RESIDUAL_POINTS), [data]);
+  const yBounds = useMemo(() => {
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    for (const row of displayData) {
+      for (const entry of series) {
+        if (!visibleSeries[entry.key]) continue;
+        const value = row[entry.key];
+        if (typeof value !== "number" || !Number.isFinite(value)) continue;
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+      }
+    }
+    return {
+      min: Number.isFinite(min) ? min : 0,
+      max: Number.isFinite(max) ? max : 1,
+    };
+  }, [displayData, series, visibleSeries]);
+  const yMin = yBounds.min;
+  const yMax = yBounds.max;
   const yPadding = Math.max((yMax - yMin) * 0.08, 0.0001);
+  const showMarkers = displayData.length <= MAX_RESIDUAL_MARKERS;
 
   return (
     <div className="analysis-results-wizard__ansys-chart analysis-results-wizard__ansys-chart--residuals">
       <div className="analysis-results-wizard__ansys-graph-title">Graph</div>
       <div className="analysis-results-wizard__ansys-graph-inner">
         <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={data} margin={{ top: 18, right: 24, left: 56, bottom: 46 }}>
+          <LineChart data={displayData} margin={{ top: 18, right: 24, left: 56, bottom: 46 }}>
             <CartesianGrid
               stroke="rgba(126, 138, 156, 0.55)"
               strokeDasharray="1 0"
@@ -173,8 +238,8 @@ function ResidualChart({
                   name={entry.label}
                   stroke={entry.color}
                   strokeWidth={2}
-                  dot={{ fill: entry.color, r: 3, strokeWidth: 1.5, stroke: "#f8fafc" }}
-                  activeDot={{ r: 4, strokeWidth: 1.5, stroke: "#f8fafc" }}
+                  dot={showMarkers ? { fill: entry.color, r: 3, strokeWidth: 1.5, stroke: "#f8fafc" } : false}
+                  activeDot={showMarkers ? { r: 4, strokeWidth: 1.5, stroke: "#f8fafc" } : false}
                   connectNulls={true}
                   isAnimationActive={false}
                 />
@@ -192,6 +257,10 @@ export default function AnalysisResultsWizard({
   clData,
   cdData,
   residualData,
+  chartMode = "aoa",
+  liveSimulation = false,
+  currentIteration = 0,
+  simulationSteps,
   onStepChange,
   onBackToGeometry,
   onExit,
@@ -230,19 +299,19 @@ export default function AnalysisResultsWizard({
     setPlotStyle("Both");
     setGridMode("X Axis");
     setShowMean(true);
-    setShowConfidence(true);
     setShowMarkers(true);
+    setShowConfidence(chartMode !== "iteration");
     if (step === "cl") {
-      setXAxisLabel("Angle of Attack [deg]");
+      setXAxisLabel(chartMode === "iteration" ? "Iteration" : "Angle of Attack [deg]");
       setYAxisLabel("Lift Coefficient [CL]");
     } else if (step === "cd") {
-      setXAxisLabel("Angle of Attack [deg]");
+      setXAxisLabel(chartMode === "iteration" ? "Iteration" : "Angle of Attack [deg]");
       setYAxisLabel("Drag Coefficient [CD]");
     } else {
       setXAxisLabel(residualData?.xLabel || "Iteration");
       setYAxisLabel(residualData?.yLabel || "Residual");
     }
-  }, [step, residualData]);
+  }, [step, residualData, chartMode]);
 
   useEffect(() => {
     if (!residualSeries.length) {
@@ -277,11 +346,10 @@ export default function AnalysisResultsWizard({
   if (typeof document === "undefined") return null;
 
   const activeChartData = activeStep.key === "cl" ? clData : cdData;
-  const pointCount = activeChartData.length;
-  const aoaMin = pointCount ? Math.min(...activeChartData.map((row) => row.AOA)) : null;
-  const aoaMax = pointCount ? Math.max(...activeChartData.map((row) => row.AOA)) : null;
-  const valueMin = pointCount ? Math.min(...activeChartData.map((row) => row.Mean)) : null;
-  const valueMax = pointCount ? Math.max(...activeChartData.map((row) => row.Mean)) : null;
+  const { pointCount, aoaMin, aoaMax, valueMin, valueMax } = useMemo(
+    () => getChartBounds(activeChartData),
+    [activeChartData]
+  );
   const activeSeriesColor = activeStep.key === "cd" ? "#d92525" : "#2563eb";
   const activeBandColor =
     activeStep.key === "cd" ? "rgba(239, 68, 68, 0.28)" : "rgba(59, 130, 246, 0.26)";
@@ -295,7 +363,9 @@ export default function AnalysisResultsWizard({
           <div className="analysis-results-wizard__details-title">Chart Controls</div>
           <div className="analysis-results-wizard__property-grid">
             <div className="analysis-results-wizard__property-label">X Axis</div>
-            <div className="analysis-results-wizard__property-value">AOA</div>
+            <div className="analysis-results-wizard__property-value">
+              {chartMode === "iteration" ? "Iteration" : "AOA"}
+            </div>
             <div className="analysis-results-wizard__property-label">Plot Style</div>
             <select
               className="analysis-results-wizard__property-select"
@@ -376,7 +446,7 @@ export default function AnalysisResultsWizard({
             <div>Chart And Tabular Data</div>
             <div>Points</div>
             <div>{pointCount || "Preview"}</div>
-            <div>AOA Range</div>
+            <div>{chartMode === "iteration" ? "Iteration range" : "AOA Range"}</div>
             <div>
               {aoaMin !== null && aoaMax !== null
                 ? `${aoaMin.toFixed(2)} to ${aoaMax.toFixed(2)}`
@@ -540,11 +610,23 @@ export default function AnalysisResultsWizard({
       <header className="analysis-results-wizard__header">
         <div>
           <h2 id="analysis-wizard-title" className="analysis-results-wizard__title">
-            Uncertainty results
+            {liveSimulation ? "Live simulation" : "Uncertainty results"}
           </h2>
           <p className="analysis-results-wizard__subtitle">
-            Step {stepIndex + 1} of {STEPS.length}: {activeStep.label}
+            {liveSimulation ? (
+              <>
+                Step {stepIndex + 1} of {STEPS.length}: {activeStep.label}
+                {currentIteration > 0 ? ` · Iteration ${currentIteration}` : " · Running…"}
+              </>
+            ) : (
+              <>Step {stepIndex + 1} of {STEPS.length}: {activeStep.label}</>
+            )}
           </p>
+          {liveSimulation && simulationSteps?.length ? (
+            <div className="analysis-results-wizard__live-status">
+              <SimulationStatusCorner steps={simulationSteps} />
+            </div>
+          ) : null}
         </div>
         <div className="analysis-results-wizard__header-actions">
           <nav className="analysis-results-wizard__dots" aria-label="Result steps">

@@ -4,9 +4,11 @@ import FileUpload from "./FileUpload";
 type ChatInputProps = {
   onSend: (text: string, file?: File | null) => void;
   disabled: boolean;
+  /** When true, only .stl files auto-upload on pick; zip/case files are not sent from here */
+  stlOnlyAutoUpload?: boolean;
 };
 
-export default function ChatInput({ onSend, disabled }: ChatInputProps) {
+export default function ChatInput({ onSend, disabled, stlOnlyAutoUpload = false }: ChatInputProps) {
   const [value, setValue] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -62,7 +64,12 @@ export default function ChatInput({ onSend, disabled }: ChatInputProps) {
 
   const handleFileChange = (file: File | null) => {
     if (file && !disabled) {
-      // ParaView-like behavior: selecting a dataset should immediately start loading.
+      const isStl = /\.stl$/i.test(file.name);
+      if (stlOnlyAutoUpload && !isStl) {
+        setSelectedFile(file);
+        return;
+      }
+      // ParaView-like: STL opens the geometry viewer immediately.
       onSend(value, file);
       setValue("");
       setSelectedFile(null);
@@ -133,7 +140,7 @@ export default function ChatInput({ onSend, disabled }: ChatInputProps) {
         </button>
       </div>
       <div className="chat-input-footer">
-        Press Ctrl + Enter to send, Shift + Enter for new line · Upload .stl / .msh / .foam or .tar.gz / .zip (max 100MB)
+        Step 1: upload your .stl here · Attach .zip case under the geometry viewer (max 100MB)
       </div>
     </div>
   );

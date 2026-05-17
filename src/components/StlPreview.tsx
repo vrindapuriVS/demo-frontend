@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { casesApi } from "../services/api";
@@ -22,13 +22,40 @@ import { buildVelocityGlyphMesh, type GlyphOptions } from "../filters/glyphs";
 import "./StlPreview.tailwind.css";
 import { useAppLayout } from "../context/AppLayoutContext";
 import { GeometryResultsNextFab, type GeometryResultsNav } from "./VtuPreview";
-import { viewerToolbarBtn, viewerToolbarBtnActive } from "./viewerToolbarClasses";
+import {
+  GeometryAxisIdentificationSection,
+  GeometryPlaneBadge,
+} from "./GeometryAxisPanel";
+import {
+  DEFAULT_GEOMETRY_PLANE,
+  applyPlaneCameraPresetThree,
+  buildAxisSummary,
+  CAMERA_FIT_PADDING,
+  cameraPresetForGeometryPlane,
+  detectGeometryPlane,
+  type AxisSummary,
+  type GeometryPlaneInfo,
+} from "./geometryPlane";
+import {
+  viewerToolbarBtn,
+  viewerToolbarBtnActive,
+  viewerToolbarBtnLensActive,
+  viewerMiniBtn,
+} from "./viewerToolbarClasses";
 
 export type StlPreviewProps = {
   caseId?: string;
   fileName: string;
   file?: File | null;
   analysisLoading?: boolean;
+  /** Demo: show wireframe while mesh is generating */
+  demoWireframe?: boolean;
+  /** Prompt + zip panel shown below the 3D view (ParaView-style) */
+  geometryPromptPanel?: ReactNode;
+  /** Bottom-right simulation status steps */
+  simulationStatusCorner?: ReactNode;
+  /** Bottom-left live CL/CD + residual charts during simulation */
+  liveChartsOverlay?: ReactNode;
   /** Always-on footer: where “next” (CL) lives after geometry */
   geometryResultsNav?: GeometryResultsNav;
 };
@@ -53,6 +80,16 @@ type SliceOptions = {
 
 type PipelineEntry = { id: string; name: string; visible: boolean };
 
+type ZoomBox = { left: number; top: number; width: number; height: number };
+type LensDragState = {
+  pointerId: number;
+  mode: "draw" | "move" | "resize";
+  startX: number;
+  startY: number;
+  startBox: ZoomBox;
+  handle?: "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+};
+
 type SceneBridge = {
   resetView: () => void;
   setDisplayOptions: (options: DisplayOptions) => void;
@@ -74,27 +111,14 @@ type SceneBridge = {
   setInteractionEnabled: (on: boolean) => void;
   setRenderPaused: (paused: boolean) => void;
   resize: () => void;
+  applyLensZoom: () => void;
+  restoreLensZoom: () => void;
 };
 
 type ProbeTooltip = {
   x: number;
   y: number;
   lines: string[];
-};
-
-type GeometryPlaneInfo = {
-  label: "XY" | "YZ" | "XZ" | "3D";
-  axis: "X" | "Y" | "Z" | null;
-  confidence: "high" | "medium" | "low";
-};
-
-type AxisSummary = {
-  x: number;
-  y: number;
-  z: number;
-  primary: "X" | "Y" | "Z";
-  secondary: "X" | "Y" | "Z";
-  thin: "X" | "Y" | "Z";
 };
 
 const PV_VIEWPORT_BG = 0x232831;
@@ -135,53 +159,6 @@ function buildLegendTicks(min: number, max: number, segmentCount = 5): number[] 
     ticks.push(min + (max - min) * (i / segmentCount));
   }
   return ticks;
-}
-
-function detectGeometryPlane(size: THREE.Vector3): GeometryPlaneInfo {
-  const dims = [
-    { axis: "X" as const, value: Math.abs(size.x) },
-    { axis: "Y" as const, value: Math.abs(size.y) },
-    { axis: "Z" as const, value: Math.abs(size.z) },
-  ];
-  dims.sort((a, b) => a.value - b.value);
-
-  const thinnest = dims[0];
-  const middle = dims[1];
-  const thickest = dims[2];
-  const thinToMiddle = thinnest.value / Math.max(middle.value, 1e-9);
-  const thinToThickest = thinnest.value / Math.max(thickest.value, 1e-9);
-
-  if (thinToMiddle <= 0.2 || thinToThickest <= 0.12) {
-    const confidence: GeometryPlaneInfo["confidence"] =
-      thinToMiddle <= 0.08 || thinToThickest <= 0.05
-        ? "high"
-        : thinToMiddle <= 0.14
-          ? "medium"
-          : "low";
-
-    if (thinnest.axis === "X") return { label: "YZ", axis: "X", confidence };
-    if (thinnest.axis === "Y") return { label: "XZ", axis: "Y", confidence };
-    return { label: "XY", axis: "Z", confidence };
-  }
-
-  return { label: "3D", axis: null, confidence: "low" };
-}
-
-function buildAxisSummary(size: THREE.Vector3): AxisSummary {
-  const dims = [
-    { axis: "X" as const, value: Math.abs(size.x) },
-    { axis: "Y" as const, value: Math.abs(size.y) },
-    { axis: "Z" as const, value: Math.abs(size.z) },
-  ].sort((a, b) => b.value - a.value);
-
-  return {
-    x: Math.abs(size.x),
-    y: Math.abs(size.y),
-    z: Math.abs(size.z),
-    primary: dims[0].axis,
-    secondary: dims[1].axis,
-    thin: dims[2].axis,
-  };
 }
 
 function makeAxisLabelSprite(label: string, color: string) {
@@ -331,11 +308,24 @@ export default function StlPreview({
   fileName,
   file,
   analysisLoading = false,
+  demoWireframe = false,
+  geometryPromptPanel,
+  simulationStatusCorner,
+  liveChartsOverlay,
   geometryResultsNav,
 }: StlPreviewProps) {
   const { hideSidebar } = useAppLayout();
   const wrapRef = useRef<HTMLDivElement>(null);
+  const viewerShellRef = useRef<HTMLDivElement>(null);
   const bridgeRef = useRef<SceneBridge | null>(null);
+  const [zoomLensEnabled, setZoomLensEnabled] = useState(false);
+  const [zoomBox, setZoomBox] = useState<ZoomBox | null>(null);
+  const zoomLensEnabledRef = useRef(false);
+  const zoomDragRef = useRef<LensDragState | null>(null);
+  const zoomBoxRef = useRef<ZoomBox | null>(null);
+  const [lensZoomCanReset, setLensZoomCanReset] = useState(false);
+  const lensZoomUiRef = useRef({ onApplied: () => {}, onCleared: () => {} });
+  const lensPreZoomRef = useRef<{ position: THREE.Vector3; target: THREE.Vector3 } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [displayOptions, setDisplayOptions] = useState<DisplayOptions>({
@@ -388,11 +378,7 @@ export default function StlPreview({
   const addDatasetInputRef = useRef<HTMLInputElement>(null);
   const [isFullscreen] = useState(true);
   const isFullscreenRef = useRef(false);
-  const [geometryPlane, setGeometryPlane] = useState<GeometryPlaneInfo>({
-    label: "3D",
-    axis: null,
-    confidence: "low",
-  });
+  const [geometryPlane, setGeometryPlane] = useState<GeometryPlaneInfo>(DEFAULT_GEOMETRY_PLANE);
   const [axisSummary, setAxisSummary] = useState<AxisSummary | null>(null);
 
   const busy = loading || analysisLoading;
@@ -403,9 +389,25 @@ export default function StlPreview({
   }, []);
 
   useEffect(() => {
+    lensZoomUiRef.current.onApplied = () => setLensZoomCanReset(true);
+    lensZoomUiRef.current.onCleared = () => setLensZoomCanReset(false);
+  }, []);
+
+  useEffect(() => {
     bridgeRef.current?.setInteractionEnabled(!busy);
     bridgeRef.current?.setRenderPaused(busy);
   }, [busy]);
+
+  useEffect(() => {
+    if (!demoWireframe) return;
+    const next: DisplayOptions = {
+      representation: "wireframe",
+      showEdges: true,
+      opacity: 1,
+    };
+    setDisplayOptions(next);
+    bridgeRef.current?.setDisplayOptions(next);
+  }, [demoWireframe]);
 
   useEffect(() => {
     isFullscreenRef.current = isFullscreen;
@@ -463,6 +465,24 @@ export default function StlPreview({
   useEffect(() => {
     bridgeRef.current?.setProbeMode(probeMode);
   }, [probeMode]);
+
+  useEffect(() => {
+    zoomLensEnabledRef.current = zoomLensEnabled;
+    zoomBoxRef.current = zoomBox;
+    if (!zoomLensEnabled) {
+      zoomDragRef.current = null;
+      setZoomBox(null);
+    }
+    const shell = viewerShellRef.current;
+    if (shell) {
+      shell.style.cursor = zoomLensEnabled ? "zoom-in" : "";
+    }
+    return () => {
+      if (shell) {
+        shell.style.cursor = "";
+      }
+    };
+  }, [zoomLensEnabled, zoomBox]);
 
   const colorFieldOptions = useMemo(() => {
     const base = [{ key: "solid", label: "Solid" }];
@@ -541,8 +561,10 @@ export default function StlPreview({
     const run = async () => {
       setLoading(true);
       setError(null);
+      setLensZoomCanReset(false);
+      lensPreZoomRef.current = null;
       bridgeRef.current = null;
-      setGeometryPlane({ label: "3D", axis: null, confidence: "low" });
+      setGeometryPlane(DEFAULT_GEOMETRY_PLANE);
       setAxisSummary(null);
       try {
         await waitForNonZeroSize(mount, isDisposed);
@@ -704,8 +726,10 @@ export default function StlPreview({
           bboxMax: normBox.max.toArray(),
           maxDim,
         });
-        setGeometryPlane(detectGeometryPlane(size));
-        setAxisSummary(buildAxisSummary(size));
+        const sizeDims = { x: size.x, y: size.y, z: size.z };
+        const planeInfo = detectGeometryPlane(sizeDims);
+        setGeometryPlane(planeInfo);
+        setAxisSummary(buildAxisSummary(sizeDims));
         mesh.position.sub(normCenter);
 
         if (loaded.kind !== "stl") {
@@ -752,12 +776,17 @@ export default function StlPreview({
         const near = Math.max(maxDim / 5000, 0.0001);
         // Prevent "Loaded but blank" when the dataset bounds are extremely tiny:
         // ensure camera distance is comfortably beyond the near plane.
-        const dist = Math.max(maxDim * 2.35, near * 250);
+        const dist = Math.max(maxDim * CAMERA_FIT_PADDING, near * 250);
         camera.near = near;
         camera.far = Math.max(maxDim * 200, 10000);
         camera.updateProjectionMatrix();
-        camera.position.set(dist * 0.62, dist * 0.48, dist * 0.62);
-        camera.lookAt(0, 0, 0);
+        const planePreset = cameraPresetForGeometryPlane(planeInfo);
+        if (planePreset) {
+          applyPlaneCameraPresetThree(camera, planePreset, dist);
+        } else {
+          camera.position.set(dist * 0.62, dist * 0.48, dist * 0.62);
+          camera.lookAt(0, 0, 0);
+        }
         controls.target.set(0, 0, 0);
         controls.update();
 
@@ -1149,6 +1178,133 @@ export default function StlPreview({
         renderer.domElement.addEventListener("click", onPointerClick);
         renderer.domElement.addEventListener("pointerleave", onPointerLeave);
 
+        const viewerShell = viewerShellRef.current ?? mount;
+        const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+        const clampBoxToRect = (zoomRect: ZoomBox, rect: DOMRect): ZoomBox => {
+          const left = clamp(zoomRect.left, 0, rect.width);
+          const top = clamp(zoomRect.top, 0, rect.height);
+          const right = clamp(zoomRect.left + zoomRect.width, 0, rect.width);
+          const bottom = clamp(zoomRect.top + zoomRect.height, 0, rect.height);
+          return {
+            left: Math.min(left, right),
+            top: Math.min(top, bottom),
+            width: Math.abs(right - left),
+            height: Math.abs(bottom - top),
+          };
+        };
+
+        const onLensShellPointerMove = (event: PointerEvent) => {
+          const shellEl = viewerShellRef.current ?? mount;
+          const rect = shellEl.getBoundingClientRect();
+          const drag = zoomDragRef.current;
+          if (!drag || event.pointerId !== drag.pointerId) return;
+          event.preventDefault();
+          const x = event.clientX - rect.left;
+          const y = event.clientY - rect.top;
+          if (drag.mode === "draw") {
+            setZoomBox(
+              clampBoxToRect(
+                {
+                  left: Math.min(drag.startX, x),
+                  top: Math.min(drag.startY, y),
+                  width: Math.abs(x - drag.startX),
+                  height: Math.abs(y - drag.startY),
+                },
+                rect
+              )
+            );
+          } else if (drag.mode === "move") {
+            const dx = x - drag.startX;
+            const dy = y - drag.startY;
+            setZoomBox(
+              clampBoxToRect(
+                {
+                  left: drag.startBox.left + dx,
+                  top: drag.startBox.top + dy,
+                  width: drag.startBox.width,
+                  height: drag.startBox.height,
+                },
+                rect
+              )
+            );
+          } else if (drag.mode === "resize") {
+            const b = { ...drag.startBox };
+            const h = drag.handle;
+            if (h?.includes("e")) b.width = Math.max(1, x - b.left);
+            if (h?.includes("s")) b.height = Math.max(1, y - b.top);
+            if (h?.includes("w")) {
+              const right = b.left + b.width;
+              b.left = Math.min(x, right - 1);
+              b.width = Math.max(1, right - b.left);
+            }
+            if (h?.includes("n")) {
+              const bottom = b.top + b.height;
+              b.top = Math.min(y, bottom - 1);
+              b.height = Math.max(1, bottom - b.top);
+            }
+            setZoomBox(clampBoxToRect(b, rect));
+          }
+        };
+
+        const onLensShellPointerDownCapture = (event: PointerEvent) => {
+          if (!zoomLensEnabledRef.current) return;
+          if (event.button !== 0) return;
+          if ((event.target as HTMLElement | null)?.closest?.("[data-lens-chrome], [data-lens-reset]")) {
+            return;
+          }
+          if (orientationRenderer.domElement.contains(event.target as Node)) return;
+          const shellEl = viewerShellRef.current ?? mount;
+          if (!shellEl.contains(event.target as Node)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const rect = shellEl.getBoundingClientRect();
+          const x = event.clientX - rect.left;
+          const y = event.clientY - rect.top;
+          controls.enabled = false;
+          zoomDragRef.current = {
+            pointerId: event.pointerId,
+            mode: "draw",
+            startX: x,
+            startY: y,
+            startBox: { left: x, top: y, width: 0, height: 0 },
+          };
+          setZoomBox({ left: x, top: y, width: 0, height: 0 });
+          shellEl.setPointerCapture?.(event.pointerId);
+          setProbeTooltip(null);
+        };
+
+        const onLensShellPointerUp = (event: PointerEvent) => {
+          const drag = zoomDragRef.current;
+          if (!drag || event.pointerId !== drag.pointerId) return;
+          try {
+            const box = zoomBoxRef.current;
+            if (drag.mode === "draw") {
+              if (box && box.width >= 12 && box.height >= 12) {
+                applyLensZoom();
+              } else {
+                setZoomBox(null);
+              }
+            }
+          } finally {
+            zoomDragRef.current = null;
+            controls.enabled = true;
+            const shellEl = viewerShellRef.current ?? mount;
+            shellEl.releasePointerCapture?.(event.pointerId);
+          }
+        };
+
+        viewerShell.addEventListener("pointermove", onLensShellPointerMove);
+        viewerShell.addEventListener("pointerdown", onLensShellPointerDownCapture, true);
+        viewerShell.addEventListener("pointerup", onLensShellPointerUp);
+        viewerShell.addEventListener("pointercancel", onLensShellPointerUp);
+
+        const detachLensShellListeners = () => {
+          viewerShell.removeEventListener("pointermove", onLensShellPointerMove);
+          viewerShell.removeEventListener("pointerdown", onLensShellPointerDownCapture, true);
+          viewerShell.removeEventListener("pointerup", onLensShellPointerUp);
+          viewerShell.removeEventListener("pointercancel", onLensShellPointerUp);
+        };
+
         const resizeViewport = () => {
           const rw = mount.clientWidth;
           const rh = mount.clientHeight;
@@ -1210,11 +1366,117 @@ export default function StlPreview({
           }
         };
 
+        type CameraSnapshot = { position: THREE.Vector3; target: THREE.Vector3 };
+        let lensPreZoom: CameraSnapshot | null = null;
+        let cameraAnimToken = 0;
+
+        const easeOutQuad = (t: number) => 1 - (1 - t) * (1 - t);
+
+        const captureLensBaseline = (position: THREE.Vector3, target: THREE.Vector3) => {
+          if (lensPreZoomRef.current || lensPreZoom) return;
+          const snapPos = position.clone();
+          const snapTarget = target.clone();
+          lensPreZoom = { position: snapPos, target: snapTarget };
+          lensPreZoomRef.current = { position: snapPos.clone(), target: snapTarget.clone() };
+        };
+
+        const animateCameraTo = (
+          endPos: THREE.Vector3,
+          endTarget: THREE.Vector3,
+          onComplete?: () => void
+        ) => {
+          const token = ++cameraAnimToken;
+          const startTarget = controls.target.clone();
+          const startPos = camera.position.clone();
+          let frame = 0;
+          const totalFrames = 14;
+          const step = () => {
+            if (token !== cameraAnimToken || disposed) return;
+            frame += 1;
+            const u = easeOutQuad(Math.min(1, frame / totalFrames));
+            controls.target.lerpVectors(startTarget, endTarget, u);
+            camera.position.lerpVectors(startPos, endPos, u);
+            controls.update();
+            if (frame < totalFrames) {
+              requestAnimationFrame(step);
+            } else if (!disposed) {
+              onComplete?.();
+            }
+          };
+          requestAnimationFrame(step);
+        };
+
+        const clearLensZoomRestore = () => {
+          lensPreZoom = null;
+          lensPreZoomRef.current = null;
+          lensZoomUiRef.current.onCleared();
+        };
+
+        const applyLensZoom = () => {
+          const box = zoomBoxRef.current;
+          const shellEl = viewerShellRef.current ?? mount;
+          const canvas = renderer.domElement;
+          if (!box || !shellEl || box.width < 12 || box.height < 12) return;
+          const shellRect = shellEl.getBoundingClientRect();
+          const canvasRect = canvas.getBoundingClientRect();
+          const fillX = shellRect.width / Math.max(box.width, 1);
+          const fillY = shellRect.height / Math.max(box.height, 1);
+          const zoomBy = Math.max(1.05, Math.min(48, Math.max(fillX, fillY) * 0.98));
+          const shellCenterX = box.left + box.width / 2;
+          const shellCenterY = box.top + box.height / 2;
+          const clientCx = shellRect.left + shellCenterX;
+          const clientCy = shellRect.top + shellCenterY;
+          ndc.x = ((clientCx - canvasRect.left) / Math.max(canvasRect.width, 1)) * 2 - 1;
+          ndc.y = -((clientCy - canvasRect.top) / Math.max(canvasRect.height, 1)) * 2 + 1;
+          raycaster.setFromCamera(ndc, camera);
+          const hits = raycaster.intersectObjects(allRaycastTargets, true);
+          const prevFocal = controls.target.clone();
+          const prevPos = camera.position.clone();
+          let nextFocal: THREE.Vector3;
+          if (hits.length) {
+            nextFocal = hits[0].point.clone();
+          } else {
+            const viewDir = new THREE.Vector3();
+            camera.getWorldDirection(viewDir);
+            const plane = new THREE.Plane();
+            plane.setFromNormalAndCoplanarPoint(viewDir, prevFocal);
+            const planeHit = new THREE.Vector3();
+            const ok = raycaster.ray.intersectPlane(plane, planeHit);
+            nextFocal = ok ? planeHit.clone() : prevFocal.clone();
+          }
+          const dx = nextFocal.x - prevFocal.x;
+          const dy = nextFocal.y - prevFocal.y;
+          const dz = nextFocal.z - prevFocal.z;
+          const endTarget = nextFocal.clone();
+          const pAfterPan = new THREE.Vector3(prevPos.x + dx, prevPos.y + dy, prevPos.z + dz);
+          const dir = pAfterPan.clone().sub(endTarget);
+          if (dir.lengthSq() < 1e-18) return;
+          dir.normalize();
+          const dist = pAfterPan.distanceTo(endTarget);
+          const endPos = endTarget.clone().add(dir.multiplyScalar(dist / zoomBy));
+          captureLensBaseline(prevPos, prevFocal);
+          setZoomBox(null);
+          animateCameraTo(endPos, endTarget, () => {
+            lensZoomUiRef.current.onApplied();
+          });
+        };
+
+        const restoreLensZoom = () => {
+          const refSnap = lensPreZoomRef.current;
+          const localSnap = lensPreZoom;
+          const snapPos = refSnap?.position ?? localSnap?.position ?? homeCam;
+          const snapTarget = refSnap?.target ?? localSnap?.target ?? homeTarget;
+          lensPreZoom = null;
+          lensPreZoomRef.current = null;
+          animateCameraTo(snapPos.clone(), snapTarget.clone(), () => {
+            lensZoomUiRef.current.onCleared();
+          });
+        };
+
         bridgeRef.current = {
           resetView: () => {
-            camera.position.copy(homeCam);
-            controls.target.copy(homeTarget);
-            controls.update();
+            clearLensZoomRestore();
+            animateCameraTo(homeCam, homeTarget);
           },
           setDisplayOptions: (options) => applyDisplay(options),
           setColorField: (fieldKey) => applyColoring(fieldKey),
@@ -1254,18 +1516,19 @@ export default function StlPreview({
             setProbeTooltip(null);
           },
           setCameraPreset: (preset) => {
-            const dist = Math.max(maxDim * 2.35, near * 250);
+            const dist = Math.max(maxDim * CAMERA_FIT_PADDING, near * 250);
             if (preset === "reset") {
-              camera.position.copy(homeCam);
-              controls.target.copy(homeTarget);
-              controls.update();
+              clearLensZoomRestore();
+              animateCameraTo(homeCam, homeTarget);
               return;
             }
-            if (preset === "front") camera.position.set(0, 0, dist);
-            else if (preset === "top") camera.position.set(0, dist, 0);
-            else if (preset === "side") camera.position.set(dist, 0, 0);
-            else camera.position.set(dist * 0.62, dist * 0.48, dist * 0.62);
-            camera.lookAt(0, 0, 0);
+            clearLensZoomRestore();
+            if (preset === "front" || preset === "top" || preset === "side") {
+              applyPlaneCameraPresetThree(camera, preset, dist);
+            } else {
+              camera.position.set(dist * 0.62, dist * 0.48, dist * 0.62);
+              camera.lookAt(0, 0, 0);
+            }
             controls.target.set(0, 0, 0);
             controls.update();
           },
@@ -1351,6 +1614,8 @@ export default function StlPreview({
           },
           setRenderPaused,
           resize: resizeViewport,
+          applyLensZoom,
+          restoreLensZoom,
         };
 
         setRenderPaused(analysisLoading);
@@ -1369,6 +1634,7 @@ export default function StlPreview({
           bridgeRef.current = null;
           cancelAnimationFrame(animId);
           ro.disconnect();
+          detachLensShellListeners();
           renderer.domElement.removeEventListener("pointermove", onPointerMove);
           renderer.domElement.removeEventListener("click", onPointerClick);
           renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
@@ -1586,12 +1852,7 @@ export default function StlPreview({
               Exit
             </button>
           )}
-          {!error && !loading && (
-            <span className="shrink-0 rounded-full bg-slate-900/70 px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide text-slate-200 ring-1 ring-slate-700/80">
-              Plane: {geometryPlane.label}
-              {geometryPlane.axis ? ` (thin ${geometryPlane.axis})` : ""}
-            </span>
-          )}
+          {!error && !loading && <GeometryPlaneBadge plane={geometryPlane} />}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1609,6 +1870,16 @@ export default function StlPreview({
           </button>
           <button type="button" className={btnBase} disabled={busy} onClick={() => onCameraPreset("iso")}>
             Iso
+          </button>
+          <button
+            type="button"
+            className={`${btnBase} min-w-[40px] px-3 ${zoomLensEnabled ? viewerToolbarBtnLensActive : ""}`}
+            disabled={busy}
+            onClick={() => setZoomLensEnabled((v) => !v)}
+            title="Lens zoom: drag a box on the model to zoom in"
+            aria-label="Lens zoom tool"
+          >
+            🔍
           </button>
           <button
             type="button"
@@ -1652,6 +1923,7 @@ export default function StlPreview({
           ) : (
             <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden lg:grid-cols-[minmax(0,4fr)_minmax(280px,1fr)] lg:items-stretch">
             <div
+              ref={viewerShellRef}
               className="relative h-full min-h-0 w-full overflow-hidden border border-slate-700/80 bg-[#1e1e1e]"
               aria-busy={busy}
             >
@@ -1660,6 +1932,21 @@ export default function StlPreview({
                 className="stl-preview-canvas-host h-full min-h-[280px] w-full"
                 aria-label="3D model canvas"
               />
+              {lensZoomCanReset && !busy && (
+                <button
+                  type="button"
+                  data-lens-reset
+                  className={`absolute left-3 top-3 z-40 ${viewerMiniBtn} border-sky-500/50 bg-sky-700/95 text-white shadow-lg hover:bg-sky-600`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    bridgeRef.current?.restoreLensZoom();
+                  }}
+                  title="Return to the view before lens zoom"
+                >
+                  Reset zoom
+                </button>
+              )}
               {probeTooltip && !busy && (
                 <div
                   className="pointer-events-none absolute z-20 rounded-md border border-slate-700/80 bg-slate-950/95 px-2 py-1.5 text-[11px] text-slate-100 shadow-lg"
@@ -1668,6 +1955,24 @@ export default function StlPreview({
                   {probeTooltip.lines.map((line, idx) => (
                     <div key={`${line}-${idx}`}>{line}</div>
                   ))}
+                </div>
+              )}
+              {zoomLensEnabled && zoomBox && !busy && (
+                <div
+                  data-lens-chrome
+                  className="pointer-events-none absolute z-30 border-2 border-emerald-300/90 bg-emerald-500/15"
+                  style={{
+                    left: zoomBox.left,
+                    top: zoomBox.top,
+                    width: Math.max(1, zoomBox.width),
+                    height: Math.max(1, zoomBox.height),
+                  }}
+                />
+              )}
+              {(simulationStatusCorner || liveChartsOverlay) && (
+                <div className="viewer-canvas-overlays">
+                  {liveChartsOverlay}
+                  {simulationStatusCorner}
                 </div>
               )}
             </div>
@@ -1680,32 +1985,7 @@ export default function StlPreview({
               </h4>
 
               <div className="space-y-4">
-                <section className="space-y-2">
-                  <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">
-                    Axis Identification
-                  </p>
-                  <div className="space-y-1 rounded-md border border-slate-800 bg-slate-900/70 p-2 text-[11px]">
-                    <p className="text-slate-300">X axis: Left ↔ Right</p>
-                    <p className="text-slate-300">Y axis: Bottom ↔ Top</p>
-                    <p className="text-slate-300">Z axis: Back ↔ Front</p>
-                    <p className="mt-1 rounded border border-sky-700/70 bg-sky-900/35 px-2 py-1 text-[11px] font-semibold text-sky-200">
-                      Near-planar: {geometryPlane.label}
-                      {geometryPlane.axis ? ` (thin ${geometryPlane.axis})` : ""}
-                    </p>
-                    {axisSummary && (
-                      <>
-                        <p className="pt-1 text-slate-400">
-                          Span: X={axisSummary.x.toFixed(3)}, Y={axisSummary.y.toFixed(3)}, Z=
-                          {axisSummary.z.toFixed(3)}
-                        </p>
-                        <p className="text-slate-400">
-                          Dominant: {axisSummary.primary} | Secondary: {axisSummary.secondary} | Thin:{" "}
-                          {axisSummary.thin}
-                        </p>
-                      </>
-                    )}
-                  </div>
-                </section>
+                <GeometryAxisIdentificationSection plane={geometryPlane} axisSummary={axisSummary} />
 
                 <section className="space-y-2">
                   <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Display</p>
@@ -2366,12 +2646,16 @@ export default function StlPreview({
             </aside>
             </div>
           )}
-          <p className="mt-2 px-0.5 text-[11px] leading-relaxed text-slate-500">
-            ParaView: <span className="text-slate-400">File → Open</span> → choose the .stl →{" "}
-            <span className="text-slate-400">Apply</span>. Solid toggles between{" "}
-            <span className="text-slate-400">Solid + Edges</span> and{" "}
-            <span className="text-slate-400">Solid</span>.
-          </p>
+          {geometryPromptPanel ? (
+            <div className="mt-3 shrink-0">{geometryPromptPanel}</div>
+          ) : (
+            <p className="mt-2 px-0.5 text-[11px] leading-relaxed text-slate-500">
+              ParaView: <span className="text-slate-400">File → Open</span> → choose the .stl →{" "}
+              <span className="text-slate-400">Apply</span>. Solid toggles between{" "}
+              <span className="text-slate-400">Solid + Edges</span> and{" "}
+              <span className="text-slate-400">Solid</span>.
+            </p>
+          )}
         </div>
 
         <div

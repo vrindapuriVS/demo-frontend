@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import "@kitware/vtk.js/Rendering/Profiles/Geometry";
 import vtkXMLUnstructuredGridReader from "../vtk/XMLUnstructuredGridReader";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor.js";
@@ -14,6 +14,20 @@ import vtkPointPicker from "@kitware/vtk.js/Rendering/Core/PointPicker.js";
 import vtkCellPicker from "@kitware/vtk.js/Rendering/Core/CellPicker.js";
 import vtkDataSetSurfaceFilter from "../vtk/DataSetSurfaceFilter";
 import { useAppLayout } from "../context/AppLayoutContext";
+import {
+  GeometryAxisIdentificationSection,
+  GeometryPlaneBadge,
+} from "./GeometryAxisPanel";
+import {
+  DEFAULT_GEOMETRY_PLANE,
+  analyzeBounds,
+  applyPlaneCameraPresetVtk,
+  cameraPresetForGeometryPlane,
+  fitVtkCameraToBounds,
+  sizeFromVtkBounds,
+  type AxisSummary,
+  type GeometryPlaneInfo,
+} from "./geometryPlane";
 import {
   viewerMiniBtn,
   viewerNextFab,
@@ -78,6 +92,11 @@ export function GeometryResultsNextFab({
 type VtuPreviewProps = {
   vtuUrl: string;
   fileName: string;
+  /** Demo: color by pressure after simulation completes */
+  demoPressureMode?: boolean;
+  geometryPromptPanel?: ReactNode;
+  simulationStatusCorner?: ReactNode;
+  liveChartsOverlay?: ReactNode;
   /** Always-on footer: where “next” (CL) lives after geometry */
   geometryResultsNav?: GeometryResultsNav;
 };
@@ -109,7 +128,15 @@ type LegendState = {
 };
 
 const API_ROOT = import.meta.env.PROD ? "" : "http://localhost:8000";
-export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: VtuPreviewProps) {
+export default function VtuPreview({
+  vtuUrl,
+  fileName,
+  demoPressureMode = false,
+  geometryPromptPanel,
+  simulationStatusCorner,
+  liveChartsOverlay,
+  geometryResultsNav,
+}: VtuPreviewProps) {
   const { hideSidebar } = useAppLayout();
   const readStoredRepresentation = (): "solid" | "mesh" => {
     try {
@@ -162,6 +189,8 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
   });
   const [hoverProbe, setHoverProbe] = useState<HoverProbe | null>(null);
   const [zoomBox, setZoomBox] = useState<ZoomBox | null>(null);
+  const [geometryPlane, setGeometryPlane] = useState<GeometryPlaneInfo>(DEFAULT_GEOMETRY_PLANE);
+  const [axisSummary, setAxisSummary] = useState<AxisSummary | null>(null);
   const actorRef = useRef<any>(null);
   const outlineActorRef = useRef<any>(null);
   const mapperRef = useRef<any>(null);
@@ -560,6 +589,8 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
       setLoading(true);
       setError(null);
       setMeta("");
+      setGeometryPlane(DEFAULT_GEOMETRY_PLANE);
+      setAxisSummary(null);
       try {
         const url = /^https?:\/\//i.test(vtuUrl) || vtuUrl.startsWith("blob:") ? vtuUrl : `${API_ROOT}${vtuUrl}`;
         if (!url.startsWith("blob:") && !/\.vtu(\?|#|$)/i.test(url)) {
@@ -685,17 +716,6 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
           scalarBarRef.current = null;
           scalarBarAttached = false;
         }
-        renderer.resetCamera();
-        renderer.resetCameraClippingRange();
-        const cam = renderer.getActiveCamera?.();
-        if (cam) {
-          cameraHomeRef.current = {
-            position: [...(cam.getPosition?.() ?? [0, 0, 1])] as [number, number, number],
-            focalPoint: [...(cam.getFocalPoint?.() ?? [0, 0, 0])] as [number, number, number],
-          };
-        }
-        renderWindow.render();
-
         const points = dataset.getPoints?.()?.getNumberOfPoints?.() ?? 0;
         const cells = dataset.getNumberOfCells?.() ?? 0;
         const bounds = dataset.getBounds?.();
@@ -707,8 +727,14 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
           const dx = Math.abs(bounds[1] - bounds[0]);
           const dy = Math.abs(bounds[3] - bounds[2]);
           const dz = Math.abs(bounds[5] - bounds[4]);
+          const { plane, axisSummary: axisInfo } = analyzeBounds(bounds);
+          setGeometryPlane(plane);
+          setAxisSummary(axisInfo);
           isNear2DRef.current = dz < 1e-8;
-          datasetRadiusRef.current = Math.max(dx, dy, dz, 1e-6) * 1.25;
+          const size = sizeFromVtkBounds(bounds);
+          const fit = fitVtkCameraToBounds(renderer, bounds);
+          datasetRadiusRef.current = fit.distance;
+          datasetCenterRef.current = fit.center;
           const min = Number(bounds[4] ?? -1);
           const max = Number(bounds[5] ?? 1);
           const lo = Number.isFinite(min) ? min : -1;
@@ -723,6 +749,14 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
             setSliceEnabled(false);
           }
         }
+        const cam = renderer.getActiveCamera?.();
+        if (cam) {
+          cameraHomeRef.current = {
+            position: [...(cam.getPosition?.() ?? [0, 0, 1])] as [number, number, number],
+            focalPoint: [...(cam.getFocalPoint?.() ?? [0, 0, 0])] as [number, number, number],
+          };
+        }
+        renderWindow.render();
         console.log("VTU loaded:", dataset);
         console.log("Points:", points);
         console.log("Cells:", cells);
@@ -1047,11 +1081,13 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
     }
     const [cx, cy, cz] = datasetCenterRef.current;
     const d = datasetRadiusRef.current;
-    if (preset === "front") cam.setPosition(cx, cy, cz + d);
-    else if (preset === "top") cam.setPosition(cx, cy + d, cz);
-    else if (preset === "side") cam.setPosition(cx + d, cy, cz);
-    else cam.setPosition(cx + d * 0.7, cy + d * 0.55, cz + d * 0.7);
-    cam.setFocalPoint(cx, cy, cz);
+    if (preset === "front" || preset === "top" || preset === "side") {
+      applyPlaneCameraPresetVtk(cam, preset, [cx, cy, cz], d);
+    } else {
+      cam.setPosition(cx + d * 0.85, cy + d * 0.65, cz + d * 0.85);
+      cam.setFocalPoint(cx, cy, cz);
+      cam.setViewUp?.(0, 0, 1);
+    }
     renderer.resetCameraClippingRange?.();
     rw.render();
   };
@@ -1094,6 +1130,16 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
       // no-op
     }
   }, [selectedScalar]);
+
+  useEffect(() => {
+    if (!demoPressureMode || scalarOptions.length === 0) return;
+    const preferred =
+      scalarOptions.find((o) => o.association === "point" && /^p$/i.test(o.name)) ||
+      scalarOptions.find((o) => o.association === "point" && /^pressure$/i.test(o.name)) ||
+      scalarOptions.find((o) => /^point:(p|pressure)$/i.test(o.key)) ||
+      scalarOptions.find((o) => /p_rgh/i.test(o.name));
+    if (preferred) setSelectedScalar(preferred.key);
+  }, [demoPressureMode, scalarOptions]);
 
   useEffect(() => {
     const actor = actorRef.current;
@@ -1437,6 +1483,7 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
           <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide ${error ? "bg-red-950/80 text-red-300 ring-1 ring-red-800/80" : loading ? "bg-amber-950/70 text-amber-200 ring-1 ring-amber-800/60" : "bg-emerald-950/70 text-emerald-200 ring-1 ring-emerald-800/60"}`}>
             {error ? "Error" : loading ? "Loading" : "Loaded"}
           </span>
+          {!loading && !error && <GeometryPlaneBadge plane={geometryPlane} />}
           {geometryResultsNav?.onExit && (
             <button type="button" className={viewerToolbarBtn} onClick={geometryResultsNav.onExit}>
               Exit
@@ -1580,10 +1627,17 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
                 </div>
               </div>
             )}
+            {(simulationStatusCorner || liveChartsOverlay) && (
+              <div className="viewer-canvas-overlays">
+                {liveChartsOverlay}
+                {simulationStatusCorner}
+              </div>
+            )}
           </div>
           <aside className="min-h-0 max-h-[min(100%,calc(100dvh-10.5rem))] overflow-y-auto overflow-x-hidden border border-slate-800 bg-[#0b1017] p-3 text-xs text-slate-300 overscroll-contain">
             <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-200">VTU Properties</h4>
             <div className="space-y-4">
+              <GeometryAxisIdentificationSection plane={geometryPlane} axisSummary={axisSummary} />
               <section className="space-y-2">
                 <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Display</p>
                 <label className="block text-[11px] text-slate-400">Representation</label>
@@ -1739,6 +1793,9 @@ export default function VtuPreview({ vtuUrl, fileName, geometryResultsNav }: Vtu
           </aside>
         </div>
         {!!meta && !error && <div className="mt-2 text-xs text-slate-400">{meta}</div>}
+        {geometryPromptPanel ? (
+          <div className="mt-3 shrink-0">{geometryPromptPanel}</div>
+        ) : null}
         {geometryResultsNav && (
           <GeometryResultsNextFab nav={geometryResultsNav} viewerBusy={loading || !!error} />
         )}
